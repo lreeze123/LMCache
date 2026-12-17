@@ -2,12 +2,15 @@ NIXL
 ====
 
 NIXL-based persistent storage — the primary production L2 backend, using NIXL
-(NVIDIA Interconnect Library) for high-performance storage I/O. Two adapter
+(NVIDIA Interconnect Library) for high-performance storage I/O. Three adapter
 types share this backend:
 
 - ``nixl_store`` — a fixed pool of storage descriptors pre-allocated at init.
 - ``nixl_store_dynamic`` — opens and registers files per operation, adding
   persist/recover across restarts and removing the open-file-descriptor limit.
+- :doc:`nixl_native` — an optional C++20 connector that registers the L1 arena
+  once per worker and supports both generic ``FILE_SEG`` and ``OBJ_SEG``
+  strategies.
 
 .. note::
 
@@ -17,6 +20,10 @@ types share this backend:
    .. code-block:: bash
 
        uv pip install lmcache[nixl]
+
+   ``nixl_native`` additionally requires NIXL 1.3 or newer development headers
+   and a build with ``BUILD_WITH_NIXL=1``. See :doc:`nixl_native` for complete
+   build and operational instructions.
 
 Static pool — ``nixl_store``
 ----------------------------
@@ -60,6 +67,13 @@ The ``OBJ`` and ``AZURE_BLOB`` backends (object stores) do not require ``file_pa
      - Object store backend.  No local file path required.
    * - ``AZURE_BLOB``
      - Object store backend for Azure Blob Storage.  No local file path required.
+
+.. note::
+
+   In MP mode the L2 adapters move data between the L1 pool, which is pinned
+   host memory, and storage. With ``GDS`` and ``GDS_MT`` the cuFile calls
+   therefore operate on host buffers, not on GPU memory. GPU-direct I/O is
+   provided by the GDS L1 tier (:ref:`mp/configuration:GDS L1 Tier`).
 
 **Configuration examples:**
 
@@ -142,8 +156,15 @@ legacy filename.
 **Optional fields (for persist):**
 
 - ``persist_enabled`` (bool, default ``true``): If ``true``, data files
-  are kept on disk at shutdown. If ``false``, all data files are deleted
-  on shutdown.
+  are kept on disk at shutdown. If ``false``, the data files this adapter
+  has indexed are deleted on shutdown, including files written by an
+  earlier run that a lookup found.
+- ``shared`` (bool, default ``false``): Set to ``true`` when several
+  LMCache servers use the same ``file_path``, for example on a shared
+  filesystem. Shutdown then deletes no files: a ``*.tmp.*`` file may be
+  another server's store in progress, and data files are used by every
+  server. ``shared: true`` requires ``persist_enabled: true``; the adapter
+  rejects the combination with ``persist_enabled: false``.
 
 Lookup always checks secondary storage (disk) on miss and lazily
 populates the in-memory index when a file is found.
@@ -161,6 +182,9 @@ populates the in-memory index when a file is found.
     # With eviction
     --l2-adapter '{"type": "nixl_store_dynamic", "backend": "GDS", "backend_params": {"file_path": "/data/nvme/l2", "use_direct_io": "true", "max_capacity_gb": "50"}, "eviction": {"eviction_policy": "LRU", "trigger_watermark": 0.9, "eviction_ratio": 0.1}}'
 
+    # Directory shared by several LMCache servers
+    --l2-adapter '{"type": "nixl_store_dynamic", "backend": "HF3FS", "backend_params": {"file_path": "/3fs/stage/lmcache/l2", "use_direct_io": "false", "max_capacity_gb": "100"}, "shared": true}'
+
     # Shard data files across a two-level subdirectory tree
     --l2-adapter '{"type": "nixl_store_dynamic", "backend": "POSIX", "backend_params": {"file_path": "/data/lmcache/l2", "use_direct_io": "false", "max_capacity_gb": "10", "shard_dirs": "true"}}'
 
@@ -168,7 +192,9 @@ populates the in-memory index when a file is found.
 
 - On **shutdown**, the adapter keeps data files on disk by default
   (``persist_enabled`` defaults to ``true``). If explicitly set to
-  ``false``, all data files are deleted to avoid orphaned storage.
+  ``false``, indexed data files are deleted to avoid orphaned storage.
+  Unless ``shared`` is set, shutdown also deletes leftover ``*.tmp.*``
+  files from stores that crashed before their rename.
 - On **startup**, the in-memory index is empty. Every lookup miss falls
   through to a secondary lookup on disk: if the deterministic file
   exists, it is treated as a hit and the in-memory index is populated

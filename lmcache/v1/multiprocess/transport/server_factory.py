@@ -11,36 +11,27 @@ if TYPE_CHECKING:
     # First Party
     from lmcache.v1.multiprocess.config import MPServerConfig
     from lmcache.v1.multiprocess.engine_module import EngineModule
-    from lmcache.v1.multiprocess.mq import MessageQueueServer
+    from lmcache.v1.multiprocess.transport.base import RequestServer
 
 
 def create_request_server(
     modules: list[EngineModule],
     mp_config: MPServerConfig,
-) -> MessageQueueServer:
-    """Create the configured request server used by the multiprocess runtime.
+) -> RequestServer:
+    """Create a configured request server for the selected transport.
 
     Args:
         modules: Ordered business modules composing the cache server.
-        mp_config: Multiprocess server configuration.
+        mp_config: Multiprocess server configuration selecting the transport.
+            The server loads the accepted request keys and enforces them on
+            every request; keys also protect the HTTP API.
 
     Returns:
         Configured, but not yet started, request server.
-
-    Raises:
-        NotImplementedError: If the selected transport runtime is not available.
     """
-    if mp_config.transport != "zmq":
-        raise NotImplementedError(
-            f"Request transport {mp_config.transport!r} is not available yet"
-        )
-
     # First Party
-    from lmcache.v1.multiprocess.transport.zmq_impl.server import (
-        build_zmq_request_server,
+    from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (
+        build_grpc_request_server,
     )
 
-    return build_zmq_request_server(modules, mp_config)
-
-
-__all__ = ["create_request_server"]
+    return build_grpc_request_server(modules, mp_config)

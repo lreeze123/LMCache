@@ -1,5 +1,16 @@
-Kubernetes Operator
-===================
+Kubernetes Operator (Deprecated)
+================================
+
+.. warning::
+
+   The LMCache Kubernetes operator (``operator/``) is **deprecated and no
+   longer maintained**. It is expected to be removed from this repository in
+   **2027Q1**. Existing release artifacts (e.g. ``operator-v*``
+   ``install.yaml``) will not receive fixes or updates.
+
+   Do not build new deployments on it. If you keep using an existing release,
+   pin to that version at your own risk. For new Kubernetes deployments,
+   follow the manual DaemonSet setup in the :doc:`deployment` guide.
 
 The LMCache Kubernetes operator automates the deployment and lifecycle
 management of LMCache multiprocess servers.  Instead of hand-writing
@@ -42,6 +53,9 @@ Prerequisites
 
 - Kubernetes 1.20+
 - ``kubectl`` configured to access your cluster
+- NVIDIA GPU Operator on NVIDIA clusters (default). Classic installs
+  register RuntimeClass ``nvidia``. CDI+NRI installs often have no
+  RuntimeClass objects; see :ref:`mp-operator-nri-cdi` below.
 - (Optional) `Prometheus Operator <https://github.com/prometheus-operator/prometheus-operator>`_
   for ServiceMonitor support
 
@@ -145,6 +159,12 @@ explicit ``true``/``false`` always wins.
    exchange incompatible handles, so a half-switched pair fails loudly at
    event import).  Set ``spec.isolatedIPC: false`` on existing CRs **before**
    upgrading to keep the old wiring.
+
+.. warning::
+   **Upgrade note.** The operator starts engines with ``--transport grpc``
+   and writes a ``grpc://`` host into the connection ConfigMap.  Restart
+   vLLM pods after upgrading the operator so they pick up the updated
+   configuration.  See :doc:`request_transport`.
 
 Connecting vLLM
 ---------------
@@ -513,13 +533,13 @@ Server
      - Description
    * - ``server.port``
      - ``5555``
-     - ZMQ listening port (1024--65535).
+     - Request listening port (1024--65535).
    * - ``server.chunkSize``
      - ``256``
      - Token chunk size.
    * - ``server.maxWorkers``
      - ``1``
-     - Worker threads for ZMQ requests.
+     - Worker threads for requests.
    * - ``server.hashAlgorithm``
      - ``blake3``
      - ``builtin``, ``sha256_cbor``, or ``blake3``.
@@ -554,7 +574,7 @@ Eviction
    * - ``eviction.policy``
      - ``LRU``
      - ``LRU`` or ``noop``.  Use ``noop`` with ``l2Backend.storePolicy: skip_l1``
-       for buffer-only mode.
+       and ``l2Backend.prefetchPolicy: skip_l1`` for buffer-only mode.
    * - ``eviction.triggerWatermark``
      - ``0.8``
      - Usage ratio (0.0--1.0] to trigger eviction.
@@ -640,6 +660,14 @@ GPU & Security
      - GPU vendor: ``nvidia`` (uses the ``nvidia`` RuntimeClass) or ``amd``
        (runs on the default runtime; also resolves ``isolatedIPC`` to
        ``false``).
+   * - ``runtimeClassName``
+     - vendor default
+     - Override the engine pod RuntimeClass. Unset keeps the vendor default
+       (``nvidia`` for NVIDIA, omitted for AMD). An empty string omits
+       ``runtimeClassName`` so pods use the default container runtime.
+       Empty does **not** add a CDI annotation; on GPU Operator NRI/CDI
+       clusters set that yourself via ``podAnnotations`` (see
+       :ref:`mp-operator-nri-cdi`).
    * - ``isolatedIPC``
      - unset (auto)
      - Run the engine with ``--isolated-ipc``: KV caches and completion events
@@ -674,6 +702,55 @@ GPU & Security
        RuntimeClass device injection, so privileged is the only path to
        ``/dev/kfd``/``/dev/dri``). Enabling it requires the namespace to allow
        the ``privileged`` Pod Security Standard.
+
+.. _mp-operator-nri-cdi:
+
+GPU Operator NRI/CDI
+~~~~~~~~~~~~~~~~~~~~
+
+CDI+NRI GPU Operator installs often have **no** ``RuntimeClass`` objects.
+The operator's NVIDIA default (``runtimeClassName: nvidia``) then leaves
+engine pods Pending (``RuntimeClass "nvidia" not found``).
+
+To see GPUs without claiming ``nvidia.com/gpu``:
+
+1. Set ``spec.runtimeClassName`` to an empty string so the operator omits
+   RuntimeClass.
+2. Request the management CDI device on the CR. The operator copies
+   ``spec.podAnnotations`` onto the DaemonSet pods. The engine container
+   name is ``lmcache``:
+
+   .. code-block:: yaml
+
+       spec:
+         runtimeClassName: ""
+         podAnnotations:
+           nvidia.cdi.k8s.io/container.lmcache: management.nvidia.com/gpu=all
+
+Do not rely on an empty ``runtimeClassName`` to inject CDI. Clusters whose
+default runtime is already NVIDIA only need the empty field.
+
+3. If the engine namespace is not the GPU Operator install namespace:
+
+   - **3-1.** NVIDIA Container Toolkit **≥ v1.20.0**: add the engine
+     namespace to the NVIDIA Container Toolkit env
+     ``NRI_MANAGEMENT_CDI_DEVICE_NAMESPACES``. Set it with Helm
+     ``toolkit.env`` at install time, or with ``ClusterPolicy``
+     ``spec.toolkit.env`` on an existing install.
+     (`NVIDIA: Requesting a Management CDI Device
+     <https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/cdi.html>`_)
+   - **3-2.** toolkit **< v1.20.0**: ``NRI_MANAGEMENT_CDI_DEVICE_NAMESPACES``
+     is not available. The engine can see GPUs only if it runs in the
+     toolkit install namespace (typically ``gpu-operator``).
+
+For reference, toolkit v1.20.0 became the GPU Operator Helm default in
+v26.7.0. The default allowed namespace is the toolkit install namespace;
+from 1.20, additional namespaces can be listed in
+``NRI_MANAGEMENT_CDI_DEVICE_NAMESPACES``, and the toolkit namespace remains
+allowed.
+
+A copy-paste CR is at
+``operator/config/samples/lmcache_v1alpha1_lmcacheengine_nri.yaml``.
 
 Scheduling
 ~~~~~~~~~~
@@ -734,7 +811,11 @@ Overrides & Extras
      - Extra pod annotations.
    * - ``podLabels``
      - --
-     - Extra pod labels.
+     - Extra pod labels. Selector labels (``app.kubernetes.io/name``,
+       ``app.kubernetes.io/instance``, and ``app.kubernetes.io/managed-by``)
+       take precedence over conflicting entries. This also applies to
+       CacheBlendEngine and LMCacheCoordinator pods. On updates, existing
+       workload selector labels retain their values.
    * - ``serviceAccountName``
      - --
      - ServiceAccount for pods.
@@ -821,7 +902,7 @@ The connection ConfigMap contains:
       "kv_connector": "LMCacheMPConnector",
       "kv_role": "kv_both",
       "kv_connector_extra_config": {
-        "lmcache.mp.host": "tcp://my-cache.default.svc.cluster.local",
+        "lmcache.mp.host": "grpc://my-cache.default.svc.cluster.local",
         "lmcache.mp.port": "5555"
       }
     }
@@ -1080,7 +1161,7 @@ CacheBlend reuses cached KV at shifted (non-prefix) positions by recomputing a
 small subset of tokens.  The operator manages it as a second CRD,
 ``CacheBlendEngine``, plus a **mutating admission webhook** that injects the
 pure-Python ``lmcache-cacheblend`` vLLM plugin into your serving pods -- so you
-do **not** rebuild the vLLM image.  See :doc:`/kv_cache_optimizations/blending`
+do **not** rebuild the vLLM image. See :doc:`/kv_cache_optimizations/cacheblend`
 for the technique itself.
 
 It has two halves the operator runs together:

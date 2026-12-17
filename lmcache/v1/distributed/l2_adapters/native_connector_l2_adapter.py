@@ -22,62 +22,106 @@ from __future__ import annotations
 
 # Standard
 from collections import defaultdict
+from functools import cache
 from typing import Any
+import ctypes
 import select
 import threading
 
 # First Party
 from lmcache.lmcache_native import Bitmap
-from lmcache.logging import init_logger
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.distributed.api import MemoryLayoutDesc, MemoryTags, ObjectKey
 from lmcache.v1.distributed.internal_api import L2StoreResult
+from lmcache.v1.distributed.key_codec import encode_storage_key
 from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
     L2TaskId,
 )
-from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.memory_management import MemoryObj, TensorMemoryObj
 from lmcache.v1.platform import create_event_notifier
 
 logger = init_logger(__name__)
 
 
-# Key separator — kept in sync with fs_l2_adapter.py and
-# csrc/storage_backends/fs/connector.cpp. Both ``@`` in ``model_name``
-# and ``@`` in ``cache_salt`` are rejected by ObjectKey.__post_init__
-# so splitting on ``@`` is unambiguous.
-_KEY_SEP = "@"
+@cache
+def _cached_ubyte_array_type(num_bytes: int) -> "type[ctypes.Array[ctypes.c_ubyte]]":
+    """Return a cached ``ctypes.c_ubyte * num_bytes`` array type.
+
+    Mirrors ``memory_management._get_cached_ubyte_array_type`` (re-implemented
+    here because that helper is module-private): ctypes builds a fresh heap
+    type for every ``(c_ubyte * N)`` expression and never reclaims it, leaking
+    ~1-2 kB per distinct ``N`` per call. Caching the type per length avoids
+    that leak; the ``from_address`` instances never own the underlying buffer,
+    so sharing the type is safe. See
+    https://github.com/LMCache/LMCache/issues/3767.
+
+    Args:
+        num_bytes: The length of the array type in bytes.
+
+    Returns:
+        The cached ``ctypes.Array`` subclass for the given length.
+    """
+    return ctypes.c_ubyte * num_bytes
 
 
 def _object_key_to_string(key: ObjectKey) -> str:
-    """Serialize an ObjectKey to the native-connector wire format.
-
-    Unsalted::
-
-        <model_name>@<kv_rank_hex>@<object_group_id_hex>@<chunk_hash_hex>
-
-    Salted (trailing ``cache_salt``)::
-
-        <model_name>@<kv_rank_hex>@<object_group_id_hex>@<chunk_hash_hex>@<cache_salt>
-    """
-    base = (
-        f"{key.model_name}{_KEY_SEP}{key.kv_rank:08x}"
-        f"{_KEY_SEP}{key.object_group_id:x}{_KEY_SEP}{key.chunk_hash.hex()}"
-    )
-    if key.cache_salt:
-        return f"{base}{_KEY_SEP}{key.cache_salt}"
-    return base
+    """Return the shared L2 storage key."""
+    return encode_storage_key(key)
 
 
 def _obj_to_memoryview(
     obj: MemoryObj,
+    pad_to_physical: bool = False,
+    *,
+    clear_padding: bool = False,
+    store_alignment: int = 0,
 ) -> memoryview:  # type: ignore[type-arg]
-    """
-    Extract a byte-oriented memoryview from a MemoryObj.
+    """Extract a byte-oriented memoryview from a MemoryObj.
 
-    Uses the MemoryObj's byte_array property which returns
-    a ctypes-backed memoryview with itemsize=1, so pybind's
-    buffer_info.size == num_bytes.
+    By default this returns ``obj.byte_array``: a ctypes-backed memoryview
+    with itemsize=1 spanning the logical size (``get_size()``), so pybind's
+    ``buffer_info.size == num_bytes``.
+
+    When ``pad_to_physical`` is true and ``obj`` is a TensorMemoryObj whose
+    physical allocation exceeds its logical size (alignment padding from the
+    L1 allocator), the view instead spans the full physical slot:
+    ``get_physical_size()`` bytes starting at ``data_ptr``. The view is a
+    zero-copy pointer overlay (no payload is allocated or copied). The
+    padding tail belongs to the object's own allocation and stays within the
+    L1 arena. Stores clear it to avoid exposing bytes from a prior use. This
+    mode exists for O_DIRECT / DMA native connectors that require buffer
+    lengths aligned to the L1 alignment (e.g. 4096 bytes).
+
+    Args:
+        obj: The memory object to expose.
+        pad_to_physical: Whether to include allocator alignment padding when
+            present.
+        clear_padding: Zero the padding before submitting a store.
+        store_alignment: Round the logical size to this many bytes for NoF
+            writes. Reads expose the full slot for previously stored objects.
+
+    Returns:
+        A byte-oriented memoryview over the object's bytes.
     """
+    if store_alignment and not isinstance(obj, TensorMemoryObj):
+        raise ValueError("NoF writes require an aligned L1 tensor allocation")
+    if pad_to_physical and isinstance(obj, TensorMemoryObj):
+        logical_size = obj.get_size()
+        num_bytes = obj.get_physical_size()
+        if store_alignment:
+            if obj.data_ptr % store_alignment:
+                raise ValueError("NoF source address is not sector-aligned")
+            required = logical_size + (-logical_size % store_alignment)
+            if required > num_bytes:
+                raise ValueError("NoF sector padding exceeds the L1 allocation")
+            num_bytes = required
+        if num_bytes > logical_size:
+            if clear_padding:
+                ctypes.memset(obj.data_ptr + logical_size, 0, num_bytes - logical_size)
+            return memoryview(
+                _cached_ubyte_array_type(num_bytes).from_address(obj.data_ptr)
+            )
     return obj.byte_array  # type: ignore[return-value]
 
 
@@ -102,18 +146,50 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     _OP_LOAD = "load"
     _OP_DELETE = "delete"
 
+    # How long ``delete()`` waits for its batch. A delete that outlives the
+    # wait keeps running and is accounted when the backend completes it.
+    _DELETE_WAIT_S = 30.0
+
     def __init__(
         self,
         native_client: Any,
+        memory_tags: MemoryTags,
         max_capacity_gb: float = 0,
         type_name: str = "",
         extra_status: dict[str, Any] | None = None,
+        pad_buffers_to_alignment: bool = False,
+        store_alignment: int = 0,
     ) -> None:
+        """Initialize the adapter over a native connector client.
+
+        Args:
+            native_client: Pybind-wrapped C++ connector client exposing
+                ``event_fd``, ``submit_batch_*``, ``drain_completions`` and
+                ``close``.
+            memory_tags: Memory tags of the connector's storage medium.
+            max_capacity_gb: Capacity in GiB used for L2 usage accounting.
+                Zero disables the capacity limit.
+            type_name: Stable adapter type label for status reporting.
+            extra_status: Extra key-value pairs merged into
+                ``report_status()``.
+            pad_buffers_to_alignment: When true, store/load submit the full
+                physical (alignment-padded) slot of each TensorMemoryObj
+                instead of just its logical bytes, so transfer lengths are
+                aligned to the L1 allocator's ``align_bytes``. Enable for
+                native connectors whose I/O path requires aligned buffer
+                lengths (e.g. O_DIRECT file storage). See
+                ``_obj_to_memoryview``.
+            store_alignment: When padding is enabled, round stores to this
+                byte boundary. Zero uses the full physical slot.
+        """
         super().__init__(max_capacity_bytes=int(max_capacity_gb * (1024**3)))
         self._client = native_client
         self._client_fd: int = int(native_client.event_fd())
         self._type_name: str = type_name or type(native_client).__name__
         self._extra_status: dict[str, Any] = dict(extra_status or {})
+        self._pad_buffers_to_alignment = pad_buffers_to_alignment
+        self._store_alignment = store_alignment
+        self._memory_tags = memory_tags
 
         # 3 distinct cross-platform notifiers for the L2 adapter
         # interface
@@ -192,8 +268,19 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         objects: list[MemoryObj],
     ) -> L2TaskId:
         key_strings = [_object_key_to_string(k) for k in keys]
-        memviews = [_obj_to_memoryview(obj) for obj in objects]
-        per_key_sizes = [obj.get_size() for obj in objects]
+        memviews = [
+            _obj_to_memoryview(
+                obj,
+                self._pad_buffers_to_alignment,
+                clear_padding=True,
+                store_alignment=self._store_alignment,
+            )
+            for obj in objects
+        ]
+        # Charge the byte count actually submitted to the backend: the
+        # physical (alignment-padded) size when padding is enabled and
+        # present, otherwise the logical size.
+        per_key_sizes = [len(mv) for mv in memviews]
 
         # Register pending op BEFORE submit to avoid race
         # with demux thread. The native submit is
@@ -266,7 +353,9 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         objects: list[MemoryObj],
     ) -> L2TaskId:
         key_strings = [_object_key_to_string(k) for k in keys]
-        memviews = [_obj_to_memoryview(obj) for obj in objects]
+        memviews = [
+            _obj_to_memoryview(obj, self._pad_buffers_to_alignment) for obj in objects
+        ]
 
         with self._lock:
             task_id = self._get_next_task_id()
@@ -294,7 +383,8 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
         Submits a batch delete to the native connector and blocks
         until the demux thread signals completion (up to 30s timeout).
         Fires ``_notify_keys_deleted`` on success so eviction policy
-        tracking stays in sync.
+        tracking stays in sync, also for a delete that completes after
+        the wait timed out.
 
         No-op if the connector does not expose ``submit_batch_delete``
         or if the key list is empty.
@@ -317,18 +407,17 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
             self._pending_delete_events[task_id] = done_event
 
         # Block until demux thread signals completion
-        if not done_event.wait(timeout=30.0):
+        if not done_event.wait(timeout=self._DELETE_WAIT_S):
             with self._lock:
                 self._pending_delete_events.pop(task_id, None)
-                # Note: _pending_ops entry may already be consumed
-                # by the demux thread; pop is safe either way.
-                for fid, entry in list(self._pending_ops.items()):
-                    if entry[1] == task_id:
-                        self._pending_ops.pop(fid, None)
-                        break
+            # Keep the pending op: the backend is still deleting, and the
+            # demux thread notifies the deleted keys when it completes.
+            # Dropping it would leave their bytes in the usage forever.
             logger.warning(
-                "delete() timed out after 30s for %d keys",
+                "delete() of %d keys still running after %.0fs; their usage "
+                "is released when it completes",
                 len(keys),
+                self._DELETE_WAIT_S,
             )
             return
 
@@ -367,6 +456,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
     # ---------------------------------------------------------------
     # Cleanup
     # ---------------------------------------------------------------
+
+    def get_memory_tags(self) -> MemoryTags:
+        """Return the memory tags given at construction."""
+        return self._memory_tags
 
     def close(self) -> None:
         self._stop.set()
@@ -412,11 +505,10 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                 continue
 
             # Collect listener notifications to fire after
-            # releasing the lock. Sizes are collected in parallel so
-            # ``_notify_keys_*`` can update the base class's byte
-            # accounting in one shot.
+            # releasing the lock. Collect sizes for batch byte accounting.
             keys_stored: list[ObjectKey] = []
             sizes_stored: list[int] = []
+            has_store_completion = False
             keys_accessed: list[ObjectKey] = []
             keys_deleted: list[ObjectKey] = []
             sizes_deleted: list[int] = []
@@ -471,7 +563,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                                     keys_stored.append(key)
                                     sizes_stored.append(0)
                         self._completed_stores[task_id] = L2StoreResult(ok, task_bytes)
-                        self._store_efd.notify()
+                        has_store_completion = True
 
                     elif op_type == self._OP_LOOKUP:
                         bitmap = Bitmap(num_keys)
@@ -510,19 +602,26 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                                 if not deleted:
                                     continue
                                 key = lookup_keys[i]
-                                # Only notify (with size) for keys we've
-                                # actually accounted for via a prior store.
-                                if key in self._key_sizes:
-                                    sizes_deleted.append(self._key_sizes.pop(key))
-                                    keys_deleted.append(key)
+                                # A key stored before this process started
+                                # has no recorded size: report it with size
+                                # 0, since it was never added to the byte
+                                # accounting, so listeners still see it.
+                                sizes_deleted.append(self._key_sizes.pop(key, 0))
+                                keys_deleted.append(key)
                         evt = self._pending_delete_events.pop(task_id, None)
                         if evt is not None:
                             delete_done_events.append(evt)
 
+                if has_store_completion:
+                    # Publish usage before exposing completions to consumers.
+                    if keys_stored:
+                        self._record_stored_bytes(keys_stored, sizes_stored)
+                    self._store_efd.notify()
+
             # Fire listener notifications outside the lock so a slow
             # listener cannot stall further demux iterations.
             if keys_stored:
-                self._notify_keys_stored(keys_stored, sizes_stored)
+                self._publish_keys_stored(keys_stored, sizes_stored)
             if keys_accessed:
                 self._notify_keys_accessed(keys_accessed)
             if keys_deleted:

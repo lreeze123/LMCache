@@ -17,8 +17,8 @@ VLLM_LOG="${VLLM_LOG_FILE:-/tmp/build_${BUILD_ID}_vllm_cpu_validation.log}"
 LMCACHE_PID=""
 VLLM_PID=""
 LMCACHE_HTTP_PORT="${LMCACHE_HTTP_PORT:-8080}"
-LMCACHE_REQUEST_PORT="${LMCACHE_REQUEST_PORT:-${LMCACHE_ZMQ_PORT:-5555}}"
-LMCACHE_REQUEST_TRANSPORT="${LMCACHE_REQUEST_TRANSPORT:-zmq}"
+LMCACHE_REQUEST_PORT="${LMCACHE_REQUEST_PORT:-5555}"
+LMCACHE_REQUEST_TRANSPORT="${LMCACHE_REQUEST_TRANSPORT:-grpc}"
 VLLM_PORT="${VLLM_PORT:-8000}"
 LMCACHE_L1_SIZE_GB="${LMCACHE_L1_SIZE_GB:-1}"
 LMCACHE_EVICTION_POLICY="${LMCACHE_EVICTION_POLICY:-LRU}"
@@ -74,24 +74,63 @@ VLLM_HF_OFFLINE="${VLLM_HF_OFFLINE:-1}"
 # Transport mode selection:
 #   LMCACHE_MP_TRANSFER_MODE=engine_driven  -> engine-driven data path,
 #       sub-selected by LMCACHE_SHM_NAME:
-#       LMCACHE_SHM_NAME=""              -> pickle transport
+#       LMCACHE_SHM_NAME=""              -> typed inline transport
 #       LMCACHE_SHM_NAME=__default__     -> shm transport (default)
 #   LMCACHE_MP_TRANSFER_MODE=lmcache_driven -> lmcache-driven IPC handle path
 LMCACHE_SHM_NAME="${LMCACHE_SHM_NAME-__default__}"
 LMCACHE_MP_TRANSFER_MODE="${LMCACHE_MP_TRANSFER_MODE:-engine_driven}"
 
+# grpc-aio and grpc-native are the gRPC transport served by
+# --grpc-server-mode aio and native.
+LMCACHE_TRANSPORT_ARGS=(--transport "${LMCACHE_REQUEST_TRANSPORT}")
 case "${LMCACHE_REQUEST_TRANSPORT}" in
-  zmq) LMCACHE_REQUEST_SCHEME="tcp" ;;
   grpc) LMCACHE_REQUEST_SCHEME="grpc" ;;
+  grpc-aio|grpc-native)
+    LMCACHE_REQUEST_SCHEME="grpc"
+    LMCACHE_TRANSPORT_ARGS=(--transport grpc
+      --grpc-server-mode "${LMCACHE_REQUEST_TRANSPORT#grpc-}")
+    ;;
   *)
     echo "Unknown LMCACHE_REQUEST_TRANSPORT='${LMCACHE_REQUEST_TRANSPORT}'" >&2
-    echo "Valid values: zmq, grpc" >&2
+    echo "Valid values: grpc, grpc-aio, grpc-native" >&2
     exit 1
     ;;
 esac
 # Set SKIP_INSTALL=1 to skip Phase 1 (install) — useful when the caller
 # has already installed everything (e.g. macOS CI workflow steps).
 SKIP_INSTALL="${SKIP_INSTALL:-0}"
+
+resolve_vllm_cpu_nightly_spec() {
+  if [ -n "${VLLM_CPU_NIGHTLY_SPEC:-}" ]; then
+    echo "Using caller-provided VLLM_CPU_NIGHTLY_SPEC=${VLLM_CPU_NIGHTLY_SPEC}"
+    return
+  fi
+
+  local platform_label=""
+  case "$(uname -s)" in
+    Darwin) platform_label="macos-latest" ;;
+    Linux) platform_label="ubuntu-22.04" ;;
+  esac
+
+  if [ -n "${platform_label}" ] && [ -z "${LMCACHE_VLLM_PIN_URL:-}" ]; then
+    export LMCACHE_VLLM_PIN_URL="https://raw.githubusercontent.com/LMCache/LMCache/github_nightly_tested_vllm/latest_tested_vllm_${platform_label}.txt"
+  fi
+
+  local resolver="${SHARED_SCRIPTS_DIR}/../../.buildkite/k3_harness/resolve-pinned-vllm.sh"
+  if [ -f "${resolver}" ]; then
+    # shellcheck disable=SC1090
+    source "${resolver}"
+  else
+    echo "Pinned vLLM resolver not found at ${resolver}; using latest CPU nightly"
+  fi
+
+  if [ -n "${PINNED_VLLM_VERSION:-}" ]; then
+    export VLLM_CPU_NIGHTLY_SPEC="vllm-cpu-nightly==${PINNED_VLLM_VERSION}"
+  else
+    export VLLM_CPU_NIGHTLY_SPEC="vllm-cpu-nightly"
+  fi
+  echo "Resolved VLLM_CPU_NIGHTLY_SPEC=${VLLM_CPU_NIGHTLY_SPEC}"
+}
 
 # Directory to collect artifacts before workspace is deleted
 ARTIFACT_DIR="/tmp/build_${BUILD_ID}_artifacts"
@@ -103,7 +142,7 @@ upload_artifacts() {
   cp -f "${VLLM_LOG}" "${ARTIFACT_DIR}/vllm_cpu_validation.log" 2>/dev/null || true
 
   if [ -n "${BUILDKITE_BUILD_ID:-}" ] && command -v buildkite-agent >/dev/null 2>&1; then
-    buildkite-agent artifact upload "${ARTIFACT_DIR}/*.log" || true
+    buildkite-agent artifact upload "${ARTIFACT_DIR}/**/*" || true
   fi
 }
 
@@ -151,6 +190,10 @@ print_failure_logs() {
 
 cleanup_processes() {
   set +e
+  local cleanup_status=0
+  if [ -n "${MP_TEST_PID_FILE:-}" ] && [ -f "$MP_TEST_PID_FILE" ]; then
+    LMCACHE_PID=$(sed -n '1p' "$MP_TEST_PID_FILE")
+  fi
   if [ -n "${VLLM_PID}" ] && kill -0 "${VLLM_PID}" 2>/dev/null; then
     echo "Stopping vLLM (PID=${VLLM_PID})"
     kill "${VLLM_PID}" 2>/dev/null || true
@@ -158,10 +201,12 @@ cleanup_processes() {
   fi
   if [ -n "${LMCACHE_PID}" ] && kill -0 "${LMCACHE_PID}" 2>/dev/null; then
     echo "Stopping LMCache server (PID=${LMCACHE_PID})"
-    kill "${LMCACHE_PID}" 2>/dev/null || true
-    wait "${LMCACHE_PID}" 2>/dev/null || true
+    python3 "${SHARED_SCRIPTS_DIR}/../../.buildkite/k3_tests/multiprocess/scripts/stop-processes.py" \
+      "$LMCACHE_PID" --ports "$LMCACHE_REQUEST_PORT" "$LMCACHE_HTTP_PORT" \
+      || cleanup_status=$?
   fi
   set -e
+  return "$cleanup_status"
 }
 
 wait_for_endpoint_contains() {
@@ -301,6 +346,12 @@ start_vllm() {
   # kept for backwards-compatibility with older vLLM CPU wheels.
   export VLLM_DEVICE=cpu
   export VLLM_TARGET_DEVICE=cpu
+  # reset_prefix_cache is a vLLM development endpoint. This E2E uses it to
+  # exercise connector-managed cache reset through the vLLM HTTP server.
+  export VLLM_SERVER_DEV_MODE=1
+  # Split-KV reductions can change greedy output between cold and cached
+  # prefill. Keep them disabled by default for exact output comparisons.
+  export VLLM_CPU_ATTN_SPLIT_KV="${VLLM_CPU_ATTN_SPLIT_KV:-0}"
   export VLLM_CPU_KVCACHE_SPACE="${VLLM_CPU_KVCACHE_SPACE}"
   export LMCACHE_MP_TRANSFER_MODE="${LMCACHE_MP_TRANSFER_MODE}"
   # Force non-MLA attention backend when the matrix profile asks for it.
@@ -333,19 +384,23 @@ start_vllm() {
   local kv_cache_bytes
   kv_cache_bytes="$(python3 -c "print(int(${VLLM_CPU_KVCACHE_SPACE} * 1024 * 1024 * 1024))")"
   # Tell LMCacheMPConnector where the lmcache server actually listens.
-  # Without this it falls back to tcp://localhost:5555 and dies with
-  # "Cannot reach the LMCache MP server" whenever the selected request
-  # transport or port differs from that legacy default.
+  # Without this it falls back to the connector's default endpoint and dies
+  # with "Cannot reach the LMCache MP server" whenever the selected request
+  # transport or port differs from that default.
   local kv_transfer_config
   kv_transfer_config="$(python3 -c "
 import json
 print(json.dumps({
     'kv_connector': 'LMCacheMPConnector',
     'kv_role': 'kv_both',
+    'kv_load_failure_policy': 'recompute',
     'kv_connector_module_path': 'lmcache.integration.vllm.lmcache_mp_connector',
     'kv_connector_extra_config': {
         'lmcache.mp.host': '${LMCACHE_REQUEST_SCHEME}://localhost',
         'lmcache.mp.port': int('${LMCACHE_REQUEST_PORT}'),
+        # CPU tensors use shared memory, not CUDA driver-mapped allocations.
+        'lmcache.mp.use_vmm_api': False,
+        'lmcache.mp.heartbeat_interval': int('${VLLM_MP_HEARTBEAT_INTERVAL:-10}'),
     },
 }))")"
   # Optional flags — appended only when set, so unrelated callers stay
@@ -362,9 +417,13 @@ print(json.dumps({
   if [ "${VLLM_TRUST_REMOTE_CODE:-0}" = "1" ]; then
     extra_serve_args+=(--trust-remote-code)
   fi
+  # The shared random-prefill bench uses chat requests; OPT has no template.
+  if [[ "$VLLM_MODEL_ID" == "facebook/opt-125m" ]]; then
+    extra_serve_args+=(--chat-template "{% for message in messages %}{{ message['content'] }}{% endfor %}")
+  fi
   echo "vLLM model: ${VLLM_MODEL_ID}"
   echo "vLLM extra args: ${extra_serve_args[*]:-<none>}"
-  vllm serve "${VLLM_MODEL_ID}" \
+  PYTHONFAULTHANDLER=1 vllm serve "${VLLM_MODEL_ID}" \
     --port "${VLLM_PORT}" \
     --dtype bfloat16 \
     --disable-hybrid-kv-cache-manager \
@@ -406,13 +465,20 @@ on_error() {
   echo "❌ CPU install validation failed (exit code: ${exit_code})"
   set +e
   print_failure_logs
-  cleanup_processes
+  if [[ "${RUNNER_OS:-}" == "Linux" && -n "${VLLM_PID:-}" ]]; then
+    # A worker killed by the kernel cannot write its own traceback.
+    sudo -n journalctl -k -b --since "@${CPU_VALIDATION_STARTED_AT}" --no-pager \
+      --grep='Out of memory|oom-kill|Killed process|segfault|invalid opcode|general protection' || true
+  fi
+  cleanup_processes || echo "❌ Process cleanup failed (exit code: $?)" >&2
+  set +e
   upload_artifacts
   cleanup_workspace || echo "❌ Workspace cleanup failed"
   set -e
   exit "$exit_code"
 }
 
+CPU_VALIDATION_STARTED_AT=$(date +%s)
 trap on_error ERR
 
 if [ "${SKIP_INSTALL}" = "1" ]; then
@@ -432,6 +498,7 @@ else
   # of `setuptools` that would block the version vllm-cpu-nightly
   # pins.
   uv pip uninstall -y vllm vllm-cpu-nightly 2>/dev/null || true
+  resolve_vllm_cpu_nightly_spec
   PIP_BIN="uv pip" \
   PIP_INSTALL_EXTRA_ARGS="--index-strategy unsafe-best-match" \
     bash "${SHARED_SCRIPTS_DIR}/install_vllm_cpu.sh"
@@ -496,7 +563,7 @@ echo "[Phase 2 / Step 3] Starting LMCache server"
 echo "LMCache log: ${LMCACHE_LOG}"
 # Build lmcache server args
 LMCACHE_ARGS=(
-  --transport "${LMCACHE_REQUEST_TRANSPORT}"
+  "${LMCACHE_TRANSPORT_ARGS[@]}"
   --port "${LMCACHE_REQUEST_PORT}"
   --http-port "${LMCACHE_HTTP_PORT}"
   --l1-size-gb "${LMCACHE_L1_SIZE_GB}"
@@ -506,7 +573,7 @@ LMCACHE_ARGS=(
 # `engine_driven` / `lmcache_driven` resolve to different worker-side
 # TransferContexts:
 #   engine_driven -> EngineDrivenTransferContext (worker gathers/scatters data)
-#     sub-mode: SHM (--shm-name __default__) or pickle (--shm-name "")
+#     sub-mode: SHM (--shm-name __default__) or inline (--shm-name "")
 #   lmcache_driven -> LMCacheDrivenTransferContext (server-side IPC handle)
 # The server only loads the paths named by --supported-transfer-mode
 # (default: lmcache_driven), so every leg passes it explicitly. Likewise
@@ -521,9 +588,9 @@ if [ "${LMCACHE_MP_TRANSFER_MODE}" = "engine_driven" ]; then
     LMCACHE_ARGS+=(--shm-name "e2e_$$")
     EXPECTED_TRANSPORT="shm"
   else
-    echo "Transport mode: engine-driven/pickle (--shm-name '${LMCACHE_SHM_NAME}')"
+    echo "Transport mode: engine-driven/inline (--shm-name '${LMCACHE_SHM_NAME}')"
     LMCACHE_ARGS+=(--shm-name "${LMCACHE_SHM_NAME}")
-    EXPECTED_TRANSPORT="pickle"
+    EXPECTED_TRANSPORT="inline"
   fi
 elif [ "${LMCACHE_MP_TRANSFER_MODE}" = "lmcache_driven" ]; then
   echo "Transport mode: lmcache-driven (IPC handle path)"
@@ -538,14 +605,21 @@ else
     LMCACHE_ARGS+=(--shm-name "e2e_$$")
     EXPECTED_TRANSPORT="shm"
   else
-    echo "Transport mode: data/pickle (--shm-name '${LMCACHE_SHM_NAME}')"
+    echo "Transport mode: data/inline (--shm-name '${LMCACHE_SHM_NAME}')"
     LMCACHE_ARGS+=(--shm-name "${LMCACHE_SHM_NAME}")
-    EXPECTED_TRANSPORT="pickle"
+    EXPECTED_TRANSPORT="inline"
   fi
 fi
 
-lmcache server "${LMCACHE_ARGS[@]}" \
-  >"${LMCACHE_LOG}" 2>&1 &
+# LMCACHE_SERVER_VENV: the server's own venv with the full wheel, while vLLM
+# runs the lmcache-client wheel (install_lmcache_cpu.sh).
+# Preserve the exact CPU server configuration for the shared restart workload.
+MP_TEST_LMCACHE_LAUNCH_SCRIPT="$ARTIFACT_DIR/launch-lmcache.sh"
+printf '#!/usr/bin/env bash\nexec ' > "$MP_TEST_LMCACHE_LAUNCH_SCRIPT"
+printf '%q ' env VLLM_TARGET_DEVICE=cpu "${LMCACHE_SERVER_VENV:+${LMCACHE_SERVER_VENV}/bin/}lmcache" server "${LMCACHE_ARGS[@]}" \
+  >> "$MP_TEST_LMCACHE_LAUNCH_SCRIPT"
+printf '\n' >> "$MP_TEST_LMCACHE_LAUNCH_SCRIPT"
+bash "$MP_TEST_LMCACHE_LAUNCH_SCRIPT" >"${LMCACHE_LOG}" 2>&1 &
 LMCACHE_PID=$!
 echo "LMCache server started (PID=${LMCACHE_PID})"
 sleep 1
@@ -559,6 +633,15 @@ if ! wait_for_endpoint_contains "http://localhost:${LMCACHE_HTTP_PORT}/healthche
   false
 fi
 echo "✅ LMCache server is healthy"
+case "${LMCACHE_REQUEST_TRANSPORT}" in
+  grpc-aio|grpc-native)
+    # A wrong flag would quietly start the sync server instead.
+    if ! grep -q "gRPC cache server (${LMCACHE_REQUEST_TRANSPORT#grpc-})" "${LMCACHE_LOG}"; then
+      echo "❌ LMCache server is not in ${LMCACHE_REQUEST_TRANSPORT#grpc-} mode. See ${LMCACHE_LOG}"
+      false
+    fi
+    ;;
+esac
 
 echo "[Phase 2 / Step 4] Installing system libs (Linux only) and starting vLLM server"
 if [ "$(uname -s)" = "Linux" ]; then
@@ -581,29 +664,42 @@ if [ "$(uname -s)" = "Linux" ]; then
   # torchcodec supports FFmpeg 4-8; the distro's ffmpeg package provides a
   # compatible libavutil. Detect via ldconfig so we match whichever
   # soname (56..60) the runner already ships.
-  if ! ldconfig -p 2>/dev/null | grep -q 'libavutil\.so'; then
+  if ! ldconfig -p 2>/dev/null | grep 'libavutil\.so' >/dev/null; then
     MISSING_PKGS+=(ffmpeg)
   fi
   if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
     echo "Installing missing system packages: ${MISSING_PKGS[*]}"
+    APT_GET=(apt-get)
     if command -v sudo >/dev/null 2>&1; then
-      sudo apt-get update -o Acquire::Retries=3
-      sudo apt-get install -y --no-install-recommends "${MISSING_PKGS[@]}"
-    else
-      apt-get update -o Acquire::Retries=3
-      apt-get install -y --no-install-recommends "${MISSING_PKGS[@]}"
+      APT_GET=(sudo apt-get)
     fi
+    # A mirror can remove a superseded .deb between the index refresh and
+    # the download. Refresh the indexes again before retrying the install.
+    for attempt in 1 2 3; do
+      if "${APT_GET[@]}" update -o Acquire::Retries=3 \
+           -o Acquire::http::No-Cache=true -o APT::Update::Error-Mode=any \
+         && "${APT_GET[@]}" install -y --no-install-recommends "${MISSING_PKGS[@]}"; then
+        break
+      else
+        apt_status=$?
+      fi
+      if [ "${attempt}" -eq 3 ]; then
+        (exit "${apt_status}") # Run the existing ERR trap and preserve the APT exit code.
+      fi
+      echo "APT setup failed (attempt ${attempt}/3), retrying in 5 seconds" >&2
+      sleep 5
+    done
   else
     echo "libnuma1 and FFmpeg runtime libs already present, skipping apt install"
   fi
 
   # Do not let a missing runtime library turn into a misleading native
   # operator error from vLLM during worker initialization.
-  if ! ldconfig -p 2>/dev/null | grep -q 'libnuma\.so\.1'; then
+  if ! ldconfig -p 2>/dev/null | grep 'libnuma\.so\.1' >/dev/null; then
     echo "❌ Required runtime library libnuma.so.1 is unavailable"
     false
   fi
-  if ! ldconfig -p 2>/dev/null | grep -q 'libavutil\.so'; then
+  if ! ldconfig -p 2>/dev/null | grep 'libavutil\.so' >/dev/null; then
     echo "❌ Required FFmpeg runtime library libavutil.so is unavailable"
     false
   fi
@@ -635,6 +731,18 @@ if ! echo "${completion_response}" | grep -q "${VLLM_MODEL_ID}"; then
 fi
 echo "✅ E2E request validation passed"
 
+if [ -n "${LMCACHE_SERVER_VENV:-}" ]; then
+  # Nothing but vLLM uses its environment, and the checkout has no built
+  # lmcache_native, so this proves vLLM imported lmcache from the client wheel.
+  client_native="$(cd /tmp && python3 -I -c 'import importlib.metadata as md
+print(md.distribution("lmcache-client").locate_file("lmcache/lmcache_native"))')"
+  if ! grep -qsF "${client_native}" /proc/[0-9]*/maps; then
+    echo "❌ No process loaded ${client_native}*.so from the lmcache-client wheel"
+    false
+  fi
+  echo "✅ vLLM runs lmcache from the lmcache-client wheel (${client_native%/*})"
+fi
+
 # Verify transport mode (logged after vLLM connects to LMCache server)
 echo "[Phase 2 / Step 5.5] Verifying transport mode: expecting '${EXPECTED_TRANSPORT}'"
 # Worker logs `Creating transfer context (device_type=<dev>, mode=<m>)`
@@ -643,7 +751,7 @@ echo "[Phase 2 / Step 5.5] Verifying transport mode: expecting '${EXPECTED_TRANS
 # of truth for which TransferContext the worker actually entered. Note:
 # the worker is a child of `vllm serve`, so its LMCache log lines land in
 # VLLM_LOG (vllm's stdout), not in LMCACHE_LOG (lmcache server's stdout).
-# The shm/pickle branches still grep LMCACHE_LOG because the strategy
+# The shm/inline branches still grep LMCACHE_LOG because the strategy
 # line is emitted by the lmcache server itself.
 if [ "${EXPECTED_TRANSPORT}" = "lmcache_driven" ]; then
   if ! grep -q "Creating transfer context.*mode=lmcache_driven" "${VLLM_LOG}" 2>/dev/null; then
@@ -653,19 +761,19 @@ if [ "${EXPECTED_TRANSPORT}" = "lmcache_driven" ]; then
   fi
   echo "✅ Transport mode confirmed: lmcache-driven (IPC handle path)"
 elif [ "${EXPECTED_TRANSPORT}" = "shm" ]; then
-  if ! grep -q "Using shm non-GPU transfer strategy" "${LMCACHE_LOG}" 2>/dev/null; then
+  if ! grep -q "Using shm engine-driven transfer strategy" "${LMCACHE_LOG}" 2>/dev/null; then
     echo "❌ Expected shm transport but server strategy line not found in log"
     tail -50 "${LMCACHE_LOG}"
     false
   fi
   echo "✅ Transport mode confirmed: shm"
-elif [ "${EXPECTED_TRANSPORT}" = "pickle" ]; then
-  if ! grep -q "Using pickle non-GPU transfer strategy" "${LMCACHE_LOG}" 2>/dev/null; then
-    echo "❌ Expected pickle transport but server strategy line not found in log"
+elif [ "${EXPECTED_TRANSPORT}" = "inline" ]; then
+  if ! grep -q "Using safe inline engine-driven transfer strategy" "${LMCACHE_LOG}" 2>/dev/null; then
+    echo "❌ Expected inline transport but server strategy line not found in log"
     tail -50 "${LMCACHE_LOG}"
     false
   fi
-  echo "✅ Transport mode confirmed: pickle"
+  echo "✅ Transport mode confirmed: safe inline tensor codec"
 fi
 
 echo "[Phase 2 / Step 6] Cleaning up Phase 2 vLLM"
@@ -680,8 +788,10 @@ echo "✅ CPU E2E validation passed"
 # Scenario:
 #   - LMCache server stays running the entire time
 #   - vLLM instance 1: request A → LMCache store; request A again → LMCache hit
+#   - Reset the external prefix cache through vLLM
+#   - request A → LMCache miss/store; request A again → LMCache hit
 #   - vLLM restart (instance 2): request A → LMCache hit (cross-instance)
-#   - All three outputs must be identical (bit-exact with temperature=0)
+#   - All outputs must be identical (bit-exact with temperature=0)
 # ═══════════════════════════════════════════════════════════════════
 
 echo "=== Cache Hit Validation (Phase 3) ==="
@@ -697,10 +807,9 @@ print(story, end='')
 " > "${PROMPT_FILE}"
 echo "Generated prompt file: ${PROMPT_FILE} ($(wc -c < "${PROMPT_FILE}") bytes)"
 
-# Reset metrics to have a clean baseline
-echo "[Phase 3 / Step 1] Resetting LMCache metrics"
-curl -fsS -X POST "http://localhost:${LMCACHE_HTTP_PORT}/metrics/reset" >/dev/null
-echo "✅ Metrics reset"
+# /metrics/reset is a no-op in MP mode (OTel counters are cumulative), so the
+# checks below compare /metrics scrapes taken before and after each request.
+echo "[Phase 3 / Step 1] Using before/after metric deltas (no metrics reset)"
 
 # Start vLLM instance 1
 echo "[Phase 3 / Step 2] Starting vLLM (instance 1)"
@@ -736,17 +845,73 @@ if [ "${READ_DELTA}" -lt 1 ]; then
 fi
 echo "✅ LMCache hit verified on same instance (${READ_DELTA} chunks read)"
 
+# Reset through vLLM so this exercises LMCacheMPConnector.reset_cache(), not the
+# LMCache HTTP management endpoint directly.
+echo "[Phase 3 / Step 5] Resetting the external prefix cache through vLLM"
+RESET_RESPONSE=$(curl -fsS -X POST \
+  "http://localhost:${VLLM_PORT}/reset_prefix_cache?reset_external=true")
+echo "Reset response: ${RESET_RESPONSE}"
+if ! echo "${RESET_RESPONSE}" | python3 -c \
+  "import json, sys; assert json.load(sys.stdin).get('success') is True"; then
+  echo "❌ vLLM did not report a successful external prefix-cache reset"
+  false
+fi
+echo "✅ vLLM external prefix-cache reset succeeded"
+
+# The first request after reset must miss the cleared LMCache data and store it
+# again. A read here would mean stale cache entries survived the reset.
+echo "[Phase 3 / Step 6] Request A after reset — expecting LMCache miss/store"
+L1_READ_BEFORE=$(scrape_metric "lmcache_mp_l1_read_chunks_total")
+L1_WRITE_BEFORE=$(scrape_metric "lmcache_mp_l1_write_chunks_total")
+OUTPUT_3=$(send_completion "${PROMPT_FILE}" 50)
+echo "Output 3: ${OUTPUT_3}"
+wait_for_metric_change \
+  "lmcache_mp_l1_write_chunks_total" "${L1_WRITE_BEFORE}" 10 || true
+L1_READ_AFTER=$(scrape_metric "lmcache_mp_l1_read_chunks_total")
+L1_WRITE_AFTER=$(scrape_metric "lmcache_mp_l1_write_chunks_total")
+READ_DELTA=$((L1_READ_AFTER - L1_READ_BEFORE))
+STORE_DELTA=$((L1_WRITE_AFTER - L1_WRITE_BEFORE))
+echo "L1 read chunks delta after reset: ${READ_DELTA}"
+echo "L1 write chunks delta after reset: ${STORE_DELTA}"
+if [ "${READ_DELTA}" -gt 0 ]; then
+  echo "❌ LMCache read stale data after the external prefix-cache reset"
+  false
+fi
+if [ "${STORE_DELTA}" -lt 1 ]; then
+  echo "❌ LMCache did not repopulate after the external prefix-cache reset"
+  false
+fi
+echo "✅ Reset verified: old data missed and ${STORE_DELTA} chunks were rewritten"
+
+# The repopulated entry must be usable on the next request.
+echo "[Phase 3 / Step 7] Request A again — expecting LMCache hit after repopulation"
+L1_READ_BEFORE=$(scrape_metric "lmcache_mp_l1_read_chunks_total")
+OUTPUT_4=$(send_completion "${PROMPT_FILE}" 50)
+echo "Output 4: ${OUTPUT_4}"
+sleep 2
+L1_READ_AFTER=$(scrape_metric "lmcache_mp_l1_read_chunks_total")
+READ_DELTA=$((L1_READ_AFTER - L1_READ_BEFORE))
+echo "L1 read chunks delta after repopulation: ${READ_DELTA}"
+if [ "${READ_DELTA}" -lt 1 ]; then
+  echo "❌ No LMCache hit after repopulating the cleared cache"
+  false
+fi
+echo "✅ LMCache hit verified after repopulation (${READ_DELTA} chunks read)"
+
 # Restart vLLM
-echo "[Phase 3 / Step 5] Restarting vLLM (instance 2)"
+echo "[Phase 3 / Step 8] Restarting vLLM (instance 2)"
+# Retain old IDs so recovery checks only the new engine's registrations.
+curl -fsS --max-time 10 "http://localhost:${LMCACHE_HTTP_PORT}/status" \
+  > "$ARTIFACT_DIR/registrations-before-vllm-restart.json"
 stop_vllm
 sleep 2
 start_vllm
 
-# Request A (third time, new vLLM instance) → should trigger read/hit from LMCache
-echo "[Phase 3 / Step 6] Request A (third) — expecting LMCache hit after vLLM restart"
+# Request A on a new vLLM instance should trigger read/hit from LMCache.
+echo "[Phase 3 / Step 9] Request A — expecting LMCache hit after vLLM restart"
 L1_READ_BEFORE=$(scrape_metric "lmcache_mp_l1_read_chunks_total")
-OUTPUT_3=$(send_completion "${PROMPT_FILE}" 50)
-echo "Output 3: ${OUTPUT_3}"
+OUTPUT_5=$(send_completion "${PROMPT_FILE}" 50)
+echo "Output 5: ${OUTPUT_5}"
 sleep 2
 L1_READ_AFTER=$(scrape_metric "lmcache_mp_l1_read_chunks_total")
 READ_DELTA=$((L1_READ_AFTER - L1_READ_BEFORE))
@@ -757,24 +922,22 @@ if [ "${READ_DELTA}" -lt 1 ]; then
 fi
 echo "✅ LMCache cross-instance hit verified (${READ_DELTA} chunks read)"
 
-# Verify all three outputs are identical
-echo "[Phase 3 / Step 7] Verifying output consistency"
-if [ "${OUTPUT_1}" != "${OUTPUT_2}" ]; then
-  echo "❌ Output mismatch between request 1 and request 2"
-  echo "  Output 1: ${OUTPUT_1}"
-  echo "  Output 2: ${OUTPUT_2}"
-  false
-fi
-if [ "${OUTPUT_1}" != "${OUTPUT_3}" ]; then
-  echo "❌ Output mismatch between request 1 and request 3 (after vLLM restart)"
-  echo "  Output 1: ${OUTPUT_1}"
-  echo "  Output 3: ${OUTPUT_3}"
-  false
-fi
-echo "✅ All three outputs are identical — cache does not alter inference results"
+# Verify every output is identical.
+echo "[Phase 3 / Step 10] Verifying output consistency"
+for output_number in 2 3 4 5; do
+  output_var="OUTPUT_${output_number}"
+  output_value="${!output_var}"
+  if [ "${OUTPUT_1}" != "${output_value}" ]; then
+    echo "❌ Output mismatch between request 1 and request ${output_number}"
+    echo "  Output 1: ${OUTPUT_1}"
+    echo "  Output ${output_number}: ${output_value}"
+    false
+  fi
+done
+echo "✅ All five outputs are identical — reset does not alter inference results"
 
 # Negative test: a completely different prompt should NOT hit the cache
-echo "[Phase 3 / Step 8] Request B (different prompt) — expecting cache MISS"
+echo "[Phase 3 / Step 11] Request B (different prompt) — expecting cache MISS"
 PROMPT_FILE_B="/tmp/build_${BUILD_ID}_phase3_prompt_b.txt"
 python3 -c "
 # A completely different prompt that shares no prefix with prompt A
@@ -794,18 +957,109 @@ if [ "${READ_DELTA}" -gt 0 ]; then
 fi
 echo "✅ Cache miss confirmed for different prompt — metrics are trustworthy"
 
-echo "[Phase 3 / Step 9] Cleaning up"
+# One representative model, transfer mode, and RPC transport reuse this environment.
+if [[ "$VLLM_MODEL_ID" == "facebook/opt-125m" &&
+      "$LMCACHE_MP_TRANSFER_MODE" == "lmcache_driven" &&
+      "$LMCACHE_REQUEST_TRANSPORT" == "grpc" ]]; then
+  echo "=== Shared fault tolerance and restart recovery (Phase 4) ==="
+  MP_SCRIPTS="${SHARED_SCRIPTS_DIR}/../../.buildkite/k3_tests/multiprocess/scripts"
+  export MP_TEST_PID_FILE="$ARTIFACT_DIR/recovery-pids.txt"
+  printf '%s\n%s\n' "$LMCACHE_PID" "$VLLM_PID" > "$MP_TEST_PID_FILE"
+  export MP_TEST_LMCACHE_LAUNCH_SCRIPT
+  export MODEL="$VLLM_MODEL_ID" BUILD_ID VLLM_PORT LMCACHE_MP_TRANSFER_MODE
+  export ENGINE_PORT="$VLLM_PORT"
+  export CHUNK_SIZE="$LMCACHE_CHUNK_SIZE"
+  export LMCACHE_PORT="$LMCACHE_REQUEST_PORT" LMCACHE_HTTP_PORT
+  export ENGINE_LOG_FILE="$VLLM_LOG"
+  export LMCACHE_RESTART_LOG="$ARTIFACT_DIR/lmcache_restart.log"
+  export RESULTS_DIR="$ARTIFACT_DIR/recovery"
+  export RR_NUM_REQUESTS=4 RR_REQUEST_LEN=512
+  # BF16 OPT-125m: 12 layers * K/V * 12 heads * 64 dimensions * 2 bytes.
+  # Offline vLLM registers its local model path instead of the served model ID.
+  export RR_TOKENS_PER_GB=$((1024 * 1024 * 1024 / 36864))
+  export RR_EXCLUDE_REGISTRATIONS="$ARTIFACT_DIR/registrations-before-vllm-restart.json"
+  RR_PREPARE_ONLY=1 RR_EXPECTED_WORKERS=1 \
+    bash "$MP_SCRIPTS/workloads/common/restart-recovery.sh"
+  FT_REUSE_SERVICES=1 NUM_PROMPTS=16 RANDOM_INPUT_LEN=512 RANDOM_OUTPUT_LEN=32 \
+    FT_REQUEST_RATE=2 FT_KILL_DELAY=1 \
+    bash "$MP_SCRIPTS/workloads/vllm/fault-tolerance.sh"
+  RR_SERVER_STOPPED=1 bash "$MP_SCRIPTS/workloads/common/restart-recovery.sh"
+  LMCACHE_PID=$(sed -n '1p' "$MP_TEST_PID_FILE")
+  echo "✅ Shared fault tolerance and restart recovery passed"
+
+  echo "=== Restart between heartbeats (Phase 5) ==="
+  stop_vllm
+  cp "$VLLM_LOG" "$ARTIFACT_DIR/vllm-slow-recovery.log"
+  GAP_DIR="$RESULTS_DIR/heartbeat_gap"
+  mkdir -p "$GAP_DIR"
+  curl -fsS --max-time 10 "http://localhost:${LMCACHE_HTTP_PORT}/status" \
+    > "$GAP_DIR/status-before-vllm-start.json"
+  VLLM_MP_HEARTBEAT_INTERVAL=90
+  # Anchor the deadline before either heartbeat thread can start.
+  HEARTBEAT_START_BOUND=$(python3 -c 'import time; print(time.monotonic())')
+  start_vllm
+  printf '%s\n%s\n' "$LMCACHE_PID" "$VLLM_PID" > "$MP_TEST_PID_FILE"
+
+  (
+    source "$MP_SCRIPTS/workloads/helpers.sh"
+    source "$MP_SCRIPTS/workloads/verification/l1-round-trip-verification.sh"
+    verify_fast_restart_cache() {
+      local phase="$1"
+      PROMPT_FILE="$GAP_DIR/$phase.prompt"
+      OUT_A="$GAP_DIR/$phase.cold"
+      OUT_B="$GAP_DIR/$phase.hit"
+      MAX_TOKENS=8
+      printf '%s %s\n' "$BUILD_ID" "$phase" > "$PROMPT_FILE"
+      l1_round_trip_build_prompt "$GAP_DIR/$phase.body" "$phase" 4
+      cat "$GAP_DIR/$phase.body" >> "$PROMPT_FILE"
+      l1_round_trip_verify_cache_service "$phase"
+    }
+    wait_for_fast_restart_store() {
+      local PROMPT_FILE="$GAP_DIR/recovery_probe.prompt"
+      local MAX_TOKENS=8
+      local writes_before writes_after deadline
+      printf '%s recovery probe\n' "$BUILD_ID" > "$PROMPT_FILE"
+      l1_round_trip_build_prompt "$GAP_DIR/recovery_probe.body" recovery_probe 4
+      cat "$GAP_DIR/recovery_probe.body" >> "$PROMPT_FILE"
+      writes_before=$(l1_round_trip_metric lmcache_mp_l1_write_chunks_total)
+      deadline=$((SECONDS + 30))
+      while ((SECONDS < deadline)); do
+        COMPLETION_TIMEOUT=$((deadline - SECONDS + 1)) \
+          l1_round_trip_send_completion "$GAP_DIR/recovery_probe.output" recovery_probe
+        sleep 1
+        writes_after=$(l1_round_trip_metric lmcache_mp_l1_write_chunks_total)
+        if ((writes_after > writes_before)); then
+          return 0
+        fi
+      done
+      echo "FAIL: Worker re-registered but completed no L1 writes after the fast restart" >&2
+      return 1
+    }
+    verify_fast_restart_cache before_fast_restart
+    python3 "$MP_SCRIPTS/workloads/verification/heartbeat-gap.py" \
+      "$GAP_DIR" "$HEARTBEAT_START_BOUND" "$VLLM_MP_HEARTBEAT_INTERVAL"
+    wait_for_fast_restart_store
+    verify_fast_restart_cache after_fast_restart
+  )
+  if grep -Fq "entering degraded mode" "$VLLM_LOG"; then
+    echo "❌ vLLM entered degraded mode during the fast-restart scenario"
+    false
+  fi
+  echo "✅ Fast restart recovered without entering degraded mode"
+fi
+
+echo "[Phase 3 / Step 12] Cleaning up"
 stop_vllm
 cleanup_processes
 echo "✅ Phase 3 cleanup completed"
 
 echo ""
 echo "=========================================="
-echo "✅ All phases passed (Phase 1 + 2 + 3)"
+echo "✅ All enabled CPU E2E phases passed"
 echo "=========================================="
 
 # Make sure lmcache/vllm processes started in this run are reaped so
-# the next CI step does not collide on their default ZMQ/HTTP ports.
+# the next CI step does not collide on their default request/HTTP ports.
 cleanup_processes
 
 # Upload artifacts BEFORE deleting the workspace

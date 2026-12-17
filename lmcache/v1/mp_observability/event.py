@@ -29,12 +29,11 @@ class EventType(Enum):
     L1_KEYS_ACCESSED = "l1.keys.accessed"
     L1_EVICTION_LOOP_TICK = "l1.eviction.loop_tick"
 
-    # L1 failure events (LM-291 health monitoring)
+    # L1 failure events (L1/L2 health monitoring)
     L1_ALLOCATION_FAILED = "l1.allocation.failed"
     L1_READ_FAILED = "l1.read.failed"
 
     # StorageManager events
-    SM_READ_PREFETCHED = "sm.read.prefetched"
     SM_READ_PREFETCHED_FINISHED = "sm.read.prefetched_finished"
     SM_WRITE_RESERVED = "sm.write.reserved"
     SM_WRITE_FINISHED = "sm.write.finished"
@@ -45,7 +44,6 @@ class EventType(Enum):
 
     # L2 Prefetch Controller events
     L2_PREFETCH_LOOKUP_SUBMITTED = "l2.prefetch.lookup.submitted"
-    L2_PREFETCH_LOOKUP_COMPLETED = "l2.prefetch.lookup.completed"
     L2_PREFETCH_LOAD_SUBMITTED = "l2.prefetch.load.submitted"
     L2_PREFETCH_LOAD_COMPLETED = "l2.prefetch.load.completed"
     # Per-adapter load task events, for throughput correlation.  Fire once
@@ -57,15 +55,15 @@ class EventType(Enum):
     # L2 Eviction Controller events
     L2_KEYS_EVICTED = "l2.keys.evicted"
 
-    # L2 adapter key-level events.
-    # Capacity topology changed (adapter added/removed/reconfigured).
+    # StorageManager capacity topology changed (L1 arena or L2 adapter).
     SM_CAPACITY_CHANGED = "sm.capacity.changed"
 
+    # L2 adapter key-level events.
     L2_KEYS_STORED = "l2.keys.stored"
     L2_KEYS_ACCESSED = "l2.keys.accessed"
     L2_KEYS_DELETED = "l2.keys.deleted"
 
-    # L2 failure events (LM-291 health monitoring)
+    # L2 failure events (L1/L2 health monitoring)
     L2_PREFETCH_FAILED = "l2.prefetch.failed"
 
     # MP Server request-level events (start/end pairs)
@@ -90,7 +88,10 @@ class EventType(Enum):
     MP_LOOKUP = "mp.lookup"
 
     # Per-chunk token bindings. Metadata (parallel lists):
-    # chunk_hashes (list[bytes]) and token_chunks (list[list[int]]).
+    # chunk_hashes (list[bytes]), token_chunks (list[list[int]]),
+    # token_offsets (list[int]: position of each chunk's first token) and
+    # parent_hashes (list[bytes | None]: the preceding chunk's hash, None
+    # for a sequence's first chunk).
     MP_TOKENS = "mp.tokens"
 
     # MP Server lifecycle sentinels (CPU-synchronous)
@@ -101,6 +102,9 @@ class EventType(Enum):
 
     # vLLM block allocation events
     MP_VLLM_BLOCK_ALLOCATION = "mp.vllm.block_allocation"
+
+    # vLLM request snapshot events
+    MP_REQUEST_SNAPSHOT = "mp.request.snapshot"
 
     # vLLM end session events
     MP_VLLM_END_SESSION = "mp.vllm.end_session"

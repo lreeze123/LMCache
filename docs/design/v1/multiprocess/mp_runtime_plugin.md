@@ -2,11 +2,10 @@
 
 ## Overview
 
-The **MP Runtime Plugin** framework allows users to run custom
-scripts (Python or Bash) alongside the LMCache multiprocess (MP /
-ZMQ) server. Plugins receive the full server configuration via an
-environment variable and run as child processes whose stdout is
-captured into the LMCache logger.
+The **MP Runtime Plugin** framework allows users to run custom scripts
+(Python or Bash) alongside the LMCache multiprocess (MP) request server.
+Plugins receive the full server configuration via an environment variable and
+run as child processes whose stdout is captured into the LMCache logger.
 
 Unlike the non-MP (vLLM integration) mode where plugins receive a
 single `LMCacheEngineConfig`, the MP mode has multiple independent
@@ -64,7 +63,7 @@ expected by `RuntimePluginLauncher`:
 
 ### `safe_asdict` / `make_json_safe`
 
-Public helpers in `lmcache.v1.utils.json_utils` that convert
+Public helpers in `lmcache.v1.common.json_utils` that convert
 dataclass instances to dicts while handling non-serializable
 fields (e.g. `pathlib.Path`) by falling back to `str()`.
 `safe_asdict` operates on dataclass instances; `make_json_safe`
@@ -73,7 +72,7 @@ primitives) and is also reused by the `/config` HTTP endpoint.
 
 ### `RuntimePluginLauncher` (base)
 
-The base launcher (in `lmcache.v1.plugin`) handles:
+The base launcher (in `lmcache.v1.server_common.plugin`) handles:
 
 - Discovering plugin files (`.py` / `.sh`) in configured locations
 - Role-based filtering (skipped when `role=None`)
@@ -190,7 +189,7 @@ CLI arguments
 
 MPRuntimePluginLauncher.__init__(
     runtime_plugin_config,   # locations + extra_config
-    mp_config,               # ZMQ server config
+    mp_config,               # request server config
     storage_manager_config,  # storage config
     obs_config,              # observability config
     http_config,             # HTTP config (optional)

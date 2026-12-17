@@ -224,10 +224,13 @@ type L2BackendSpec struct {
 	StorePolicy *string `json:"storePolicy,omitempty"`
 
 	// prefetchPolicy controls how keys flow from L2 back to L1 on
-	// cache misses. "default" picks the first adapter that has the key.
+	// cache misses. "default" picks the first adapter that has the key
+	// and keeps loaded keys in L1. "skip_l1" deletes them after the read
+	// (buffer-only mode — pair with storePolicy=skip_l1).
+	// "retain" is a deprecated alias of "default".
 	// +optional
 	// +kubebuilder:default="default"
-	// +kubebuilder:validation:Enum=default;retain
+	// +kubebuilder:validation:Enum=default;skip_l1;retain
 	PrefetchPolicy *string `json:"prefetchPolicy,omitempty"`
 
 	// prefetchMaxInFlight limits the number of concurrent prefetch
@@ -424,6 +427,18 @@ type LMCacheEngineSpec struct {
 	// +kubebuilder:default="nvidia"
 	// +kubebuilder:validation:Enum=nvidia;amd
 	GPUVendor *string `json:"gpuVendor,omitempty"`
+
+	// runtimeClassName overrides the RuntimeClass for the engine pods. When unset,
+	// it is derived from gpuVendor: "nvidia" uses the NVIDIA GPU Operator's
+	// "nvidia" RuntimeClass, "amd" uses none (the default container runtime). Set
+	// it explicitly to run on a cluster whose GPU runtime is already the default
+	// (e.g. NVIDIA nodes without the GPU Operator, where no "nvidia" RuntimeClass
+	// object exists); an empty string omits runtimeClassName so pods use the
+	// default container runtime. On GPU Operator NRI/CDI clusters, combine an
+	// empty string with spec.podAnnotations
+	// nvidia.cdi.k8s.io/container.lmcache: management.nvidia.com/gpu=all.
+	// +optional
+	RuntimeClassName *string `json:"runtimeClassName,omitempty"`
 
 	// image defines the container image to use.
 	// +optional

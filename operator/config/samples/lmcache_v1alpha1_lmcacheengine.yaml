@@ -14,7 +14,7 @@ spec:
 
   # -- Server config --
   # server:
-  #   port: 5555                  # default, ZMQ server port [1024, 65535]
+  #   port: 5555                  # default, gRPC server port [1024, 65535]
   #   httpPort: 8080              # default, HTTP frontend port (health, admin)
   #   chunkSize: 256              # default, token chunk size
   #   maxWorkers: 1               # default, worker threads
@@ -64,7 +64,7 @@ spec:
   #
   #   # L2 policies
   #   storePolicy: default        # default | skip_l1 (buffer-only mode)
-  #   prefetchPolicy: default     # default
+  #   prefetchPolicy: default     # default | skip_l1 (buffer-only mode)
   #   prefetchMaxInFlight: 8      # default, max concurrent L2->L1 loads
 
   # -- Init containers (optional) --
@@ -156,6 +156,17 @@ spec:
   # cannot see them otherwise. Requires the namespace to allow the privileged
   # Pod Security Standard.
   # privileged: false
+  #
+  # GPU Operator NRI/CDI clusters have no RuntimeClass objects. Set this to an
+  # empty string so the operator omits runtimeClassName, and set podAnnotations
+  # to nvidia.cdi.k8s.io/container.lmcache: management.nvidia.com/gpu=all.
+  # If the engine runs outside the GPU Operator install namespace, NVIDIA
+  # Container Toolkit v1.20.0+ is required and
+  # NRI_MANAGEMENT_CDI_DEVICE_NAMESPACES must include the engine namespace.
+  # See lmcache_v1alpha1_lmcacheengine_nri.yaml.
+  # runtimeClassName: ""
+  # podAnnotations:
+  #   nvidia.cdi.k8s.io/container.lmcache: management.nvidia.com/gpu=all
 
   # -- Extra CLI flags (appended last, can override any auto-generated flag) --
   # extraArgs: []

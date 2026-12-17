@@ -108,10 +108,11 @@ The concrete backend owns their types and ABI details.
 ```text
 lmcache/v1/platform/base/event_ipc.py     # protocol, lookup, default backend
 lmcache/v1/platform/base/device_spec.py  # optional DeviceSpec capability
-lmcache/v1/platform/cpu/__init__.py      # CPU stub backend registration
-lmcache/v1/platform/cuda/__init__.py     # CUDA backend registration
-lmcache/v1/platform/musa/event_ipc.py    # MUSA capability gate and adapter
-lmcache/v1/platform/musa/ipc_wrapper.py  # MUSA availability and torch.musa loader
+lmcache/v1/platform/devices/cpu/__init__.py      # CPU stub backend registration
+lmcache/v1/platform/devices/cuda/__init__.py     # CUDA backend registration
+lmcache/v1/platform/devices/rocm/event_ipc.py    # ROCm opt-in host event wait
+lmcache/v1/platform/devices/musa/event_ipc.py    # MUSA capability gate and adapter
+lmcache/v1/platform/devices/musa/ipc_wrapper.py  # MUSA availability and torch.musa loader
 ```
 
 ### Default backend
@@ -135,9 +136,18 @@ backend before the multiprocess handle path can use them. This prevents an
 unsupported or misspelled device type from silently selecting the active
 accelerator's event implementation.
 
+### ROCm backend
+
+ROCm uses the CUDA selection by default. With `LMCACHE_ROCM_HOST_EVENT_WAIT`
+set, `RocmDeviceSpec` selects `RocmHostWaitEventIPCBackend`, whose `wait_event`
+waits for the event on the host instead of queueing a stream wait, and falls
+back to the stream wait after a timeout. Before ROCm 7.14 that stream wait is
+a kernel that holds a compute unit; from 7.14 on it is a command-processor
+barrier. See `../devices/rocm/host_event_wait.md`.
+
 ### MUSA backend
 
-`MusaEventIPCBackend` lives under `lmcache/v1/platform/musa/`. It first checks
+`MusaEventIPCBackend` lives under `lmcache/v1/platform/devices/musa/`. It first checks
 `is_musa_event_ipc_available()` from `musa/ipc_wrapper.py`, then adapts the
 current TorchMUSA event API through `DefaultEventIPCBackend`:
 
@@ -148,7 +158,7 @@ handle = event.ipc_handle()
 remote_event = torch_musa.Event.from_ipc_handle(device, handle)
 ```
 
-The generic layer does not import `platform.musa`; only the MUSA `DeviceSpec`
+The generic layer does not import `platform.devices.musa`; only the MUSA `DeviceSpec`
 and backend do. If the opt-in MUSA event API is unavailable,
 `check_event_support()` raises a device-named `RuntimeError`. Memory IPC and
 server-side block transfer are separate capabilities and are not required to
@@ -182,12 +192,13 @@ This keeps platform capabilities together. Adding another backend requires a
 new platform package/spec, not an edit to the multiprocess transfer modules.
 
 CUDA selects between two backends via the process-global isolated-IPC switch
-(`lmcache/v1/platform/isolated_ipc.py`, default off): the timeline-semaphore
+(`lmcache.v1.platform.ipc_policy`, default off): the timeline-semaphore
 backend works across containers that share no host IPC namespace or
 `/dev/shm` (see `../cuda/timeline_semaphore_event_ipc.md`), while
 `DefaultEventIPCBackend` uses CUDA interprocess event handles. The switch is
 set at process initialization from `lmcache.mp.isolated_ipc` (vLLM connector
-extra_config) and `--isolated-ipc` (MP server CLI), before the first backend
+extra_config), `--isolated-ipc` (MP server CLI) and `lmcache bench server
+--isolated-ipc`, before the first backend
 resolution; the selection is module-level, not spec-instance state, so every
 `DeviceSpec` instance in the process resolves identically.
 
@@ -218,8 +229,8 @@ or support probing for each event operation.
 The following generic modules use only the platform API:
 
 - `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py`
-- `lmcache/v1/multiprocess/futures.py`
-- `lmcache/v1/multiprocess/transfer_context/worker_transfer.py`
+- `lmcache/v1/transport/futures.py`
+- `lmcache/v1/client/worker_transfer.py`
 
 `DeviceMessagingFuture` is the device-neutral implementation. The old
 `CUDAMessagingFuture` name remains an alias, and `to_cuda_future()` remains an
@@ -270,11 +281,11 @@ injected event modules.
 
 ## Review Checklist
 
-- [ ] Generic handle-path modules do not import `platform.musa`.
+- [ ] Generic handle-path modules do not import `platform.devices.musa`.
 - [ ] Generic handle-path modules do not branch on a concrete device type.
 - [ ] `CUDAMessagingFuture` and `to_cuda_future` remain compatible aliases.
 - [ ] Concrete device specs explicitly register their event IPC backends.
 - [ ] Missing specs and unsupported event IPC fail without fallback.
-- [ ] MUSA event behavior is isolated under `platform/musa`.
+- [ ] MUSA event behavior is isolated under `platform/devices/musa`.
 - [ ] Unsupported event IPC fails before unsafe memory access.
 - [ ] Platform and future tests cover import/export and stream ordering.

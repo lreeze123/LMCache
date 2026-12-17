@@ -1,4 +1,7 @@
-# LMCache Kubernetes Operator
+# LMCache Kubernetes Operator (Deprecated)
+
+> [!CAUTION]
+> The LMCache Kubernetes operator (`operator/`) is **deprecated and no longer maintained**. It is expected to be removed from this repository in **2027Q1**. Existing release artifacts (e.g. the `operator-v*` / `operator-latest` / `operator-nightly-latest` `install.yaml`) will not receive fixes or updates. Do not build new deployments on it; if you keep using an existing release, pin to that version at your own risk. For a supported path, deploy LMCache with plain Kubernetes manifests as described in the [Kubernetes deployment guide](https://docs.lmcache.ai/mp/deployment.html).
 
 A Kubernetes operator that automates the deployment and lifecycle management of [LMCache](https://github.com/LMCache/LMCache) multiprocess cache servers. It manages a single CRD (`LMCacheEngine`) and reconciles it into a DaemonSet, ConfigMap, Service, and optional ServiceMonitor.
 
@@ -15,6 +18,8 @@ See [DESIGN.md](DESIGN.md) for architecture details, reconciliation logic, and C
 
 > [!IMPORTANT]
 > By default the operator runs LMCache pods with `runtimeClassName: nvidia` and `NVIDIA_VISIBLE_DEVICES=all` to gain GPU visibility without consuming GPU resources via the device plugin. This allows the serving engine (e.g., vLLM) to claim all GPUs on the node. On most clusters that is enough; on some, the engine cannot see the GPUs unless the pod is also privileged. Set `spec.privileged: true` to run the engine container in privileged mode (default `false`). When it is enabled, clusters using Pod Security Standards must allow the `privileged` profile for the LMCache namespace.
+>
+> On GPU Operator CDI+NRI clusters there is often no `RuntimeClass` object. Set `spec.runtimeClassName: ""` and put the management CDI annotation on `spec.podAnnotations` (see [lmcache_v1alpha1_lmcacheengine_nri.yaml](config/samples/lmcache_v1alpha1_lmcacheengine_nri.yaml)). Empty `runtimeClassName` omits the field only; it does not inject CDI.
 >
 > On AMD ROCm clusters, `spec.gpuVendor: amd` omits `runtimeClassName` and skips NVIDIA-specific env vars.
 
